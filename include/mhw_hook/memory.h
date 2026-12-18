@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-//  mhw_hook::memory — Low-level x64 Virtual Memory, PE Bounds & Atomic Patching
+//  mhw_hook::memory -- Low-level x64 Virtual Memory, PE Bounds & Atomic Patching
 //
 //  Design goals:
 //   - Zero <windows.h> leakage in public headers

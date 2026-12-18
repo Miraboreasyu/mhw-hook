@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-//  mhw_hook::detour — Strict W^X Chained Inline Detour Engine
+//  mhw_hook::detour -- Strict W^X Chained Inline Detour Engine
 //
 //  Canonical relay/trampoline layout (interoperable across MHW:I plugins):
 //    [slot +  0..13] : FF 25 00 00 00 00 <u64 detourFn>  (14B abs relay)

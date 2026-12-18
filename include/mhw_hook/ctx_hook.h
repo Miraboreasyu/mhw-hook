@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-//  mhw_hook::ctx_hook — Mid-Function Context Hooks, Machine-Code Emitter,
+//  mhw_hook::ctx_hook -- Mid-Function Context Hooks, Machine-Code Emitter,
 //                       Call-Site Gates & Pattern Scanning
 //
 //  Designed for CT-style / mid-function hooks (e.g. auto_quest_start,
@@ -47,11 +47,11 @@ public:
         for (int i = 0; i < 8; ++i) buf_.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFU));
         return *this;
     }
-    // FF 25 00 00 00 00 <u64 to> — position-independent 64-bit absolute jmp.
+    // FF 25 00 00 00 00 <u64 to> -- position-independent 64-bit absolute jmp.
     Emitter& jmpAbs(std::uint64_t to) {
         return b({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00}).u64(to);
     }
-    // FF 15 02 00 00 00 EB 08 <u64 to> — position-independent 64-bit absolute call.
+    // FF 15 02 00 00 00 EB 08 <u64 to> -- position-independent 64-bit absolute call.
     Emitter& callAbs(std::uint64_t to) {
         return b({0xFF, 0x15, 0x02, 0x00, 0x00, 0x00, 0xEB, 0x08}).u64(to);
     }
