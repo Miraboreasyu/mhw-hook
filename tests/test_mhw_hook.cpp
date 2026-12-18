@@ -694,6 +694,61 @@ bool Test10_AutoGrowingCtxArena() {
     return true;
 }
 
+// ============================================================================
+//  Test 11: Pass 2 downward MEM_FREE scan + AllocationBase leapfrog (4KB / 16KB / 128KB)
+// ============================================================================
+bool Test11_DownwardPass2FallbackScan() {
+    // Carve a private 2 MB window, release it, then occupy the upper 1 MB so Pass 1 has zero
+    // space above anchorUp and Pass 2 MUST leapfrog the occupied upper half and allocate below.
+    const std::size_t kWindowSz = 0x200000U;
+    void* probe = ::VirtualAlloc(nullptr, kWindowSz, MEM_RESERVE, PAGE_NOACCESS);
+    EXPECT_TRUE(probe != nullptr);
+    const auto winLo  = reinterpret_cast<std::uintptr_t>(probe);
+    const auto winMid = winLo + 0x100000U;
+    const auto winHi  = winLo + kWindowSz;
+    EXPECT_TRUE(::VirtualFree(probe, 0U, MEM_RELEASE) != FALSE);
+
+    // Occupy [winMid, winHi) to simulate a huge allocation blocking everything above anchorUp.
+    void* blocker = ::VirtualAlloc(reinterpret_cast<void*>(winMid), 0x100000U, MEM_RESERVE, PAGE_NOACCESS);
+    EXPECT_TRUE(blocker != nullptr);
+
+    // Also place a 64 KB obstacle at [winMid - 0x20000, winMid - 0x10000) to leave a 64 KB free
+    // gap above it, verifying that a 128 KB request snaps cleanly past the obstacle without
+    // skipping the 128 KB hole immediately below it!
+    void* island = ::VirtualAlloc(reinterpret_cast<void*>(winMid - 0x20000U), 0x10000U, MEM_RESERVE, PAGE_NOACCESS);
+    EXPECT_TRUE(island != nullptr);
+
+    const std::size_t sizes[3]{ mhw_hook::kPageSize, 4U * mhw_hook::kPageSize, 32U * mhw_hook::kPageSize };
+    std::uintptr_t allocs[3]{};
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 3; ++i) {
+        mhw_hook::NearAllocOptions opts{};
+        opts.minAddr    = winLo;
+        opts.maxAddr    = winHi;
+        opts.anchorUp   = winMid; // Entire [winMid, winHi) is occupied -> Pass 1 fails -> Pass 2 runs!
+        opts.anchorDown = winHi;  // Forces leapfrog across the 1 MB blocker + island!
+        opts.size       = sizes[i];
+        opts.commit     = (i == 0);
+        opts.executable = false;
+
+        allocs[i] = mhw_hook::ReserveNearRegion(opts);
+        EXPECT_TRUE(allocs[i] != 0U);
+        EXPECT_TRUE(allocs[i] >= winLo && allocs[i] + sizes[i] <= winMid);
+        EXPECT_TRUE((allocs[i] & 0xFFFFULL) == 0ULL);
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    EXPECT_TRUE(ms < 100);
+
+    for (std::uintptr_t p : allocs) {
+        mhw_hook::ReleaseRegion(p);
+    }
+    ::VirtualFree(island, 0U, MEM_RELEASE);
+    ::VirtualFree(blocker, 0U, MEM_RELEASE);
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -708,6 +763,7 @@ int main() {
     RUN_TEST(Test8_Scale512BatchAndMultiWave);
     RUN_TEST(Test9_DepSafeRollbackAndConcurrentPatch);
     RUN_TEST(Test10_AutoGrowingCtxArena);
+    RUN_TEST(Test11_DownwardPass2FallbackScan);
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

@@ -297,11 +297,21 @@ std::uintptr_t ReserveNearRegion(const NearAllocOptions& opts) noexcept {
     }
 
     // Pass 2: Scan DOWNWARD from anchorDown (typically exeBase) with AllocationBase leapfrogging.
+    // On Windows, VirtualQuery(addr) inside a MEM_FREE region always reports
+    // BaseAddress = page_floor(addr) and RegionSize = freeEnd - BaseAddress (NOT from freeStart).
+    // Querying at the 64KB-aligned candidate start `cand` (rather than `cur - 1`) gives the exact
+    // contiguous free span starting at `cand` in one syscall, while occupied regions still report
+    // AllocationBase so multi-section modules/heaps are leapfrogged in one step.
     {
-        std::uintptr_t cur = anchorDown & ~(gran - 1ULL);
+        std::uintptr_t cur = anchorDown;
         for (int iter = 0; iter < kMaxScanIters && cur > minAddr && (cur - minAddr) >= allocSize; ++iter) {
+            const std::uintptr_t cand = (cur - allocSize) & ~(gran - 1ULL);
+            if (cand < minAddr || cand >= cur) {
+                break;
+            }
+
             MEMORY_BASIC_INFORMATION mbi{};
-            if (::VirtualQuery(reinterpret_cast<LPCVOID>(cur - 1U), &mbi, sizeof(mbi)) == 0U ||
+            if (::VirtualQuery(reinterpret_cast<LPCVOID>(cand), &mbi, sizeof(mbi)) == 0U ||
                 mbi.RegionSize == 0U) {
                 break;
             }
@@ -310,30 +320,32 @@ std::uintptr_t ReserveNearRegion(const NearAllocOptions& opts) noexcept {
             if (regBase > UINTPTR_MAX - mbi.RegionSize) break;
             const std::uintptr_t regEnd = regBase + mbi.RegionSize;
 
-            if (mbi.State == MEM_FREE && mbi.RegionSize >= allocSize) {
-                const std::uintptr_t lo = (std::max)(minAddr, regBase);
-                const std::uintptr_t hi = (std::min)(cur, regEnd);
-                if (hi >= lo && (hi - lo) >= allocSize) {
-                    std::uintptr_t cand = (hi - allocSize) & ~(gran - 1ULL);
-                    for (int tries = 0; tries < kMaxRegionTries && cand >= lo; ++tries) {
-                        if (cand + allocSize <= hi) {
-                            if (std::uintptr_t p = TryAllocRegionAt(cand, allocSize, allocType, prot)) {
-                                return p;
-                            }
-                        }
-                        if (cand < gran) break;
-                        cand -= gran;
+            if (mbi.State == MEM_FREE) {
+                const std::size_t freeFromCand = (regEnd > cand) ? (regEnd - cand) : 0U;
+                if (freeFromCand >= allocSize && cand <= maxAddr - allocSize) {
+                    if (std::uintptr_t p = TryAllocRegionAt(cand, allocSize, allocType, prot)) {
+                        return p;
                     }
+                    // Concurrent race at `cand`: step strictly below `cand`.
+                    cur = cand;
+                    continue;
                 }
+                // Free gap at `cand` is shorter than `allocSize` (an obstacle sits at `regEnd < cand + allocSize <= cur`).
+                // Snap `cur` to `regEnd` so the next `cand` sits flush against the obstacle without skipping holes.
+                cur = (regEnd < cur && regEnd > cand) ? regEnd : cand;
+                continue;
             }
 
-            // Leapfrog entire multi-section allocations in one step when non-free.
+            // Occupied region: leapfrog entire multi-section allocations in one step.
             std::uintptr_t stepBase = regBase;
-            if (mbi.State != MEM_FREE && allocBase != 0U && allocBase < stepBase) {
+            if (allocBase != 0U && allocBase < stepBase) {
                 stepBase = allocBase;
             }
             const std::uintptr_t next = stepBase & ~(gran - 1ULL);
-            if (next <= minAddr || next >= cur) break;
+            if (next >= cur) {
+                cur = cand;
+                continue;
+            }
             cur = next;
         }
     }
