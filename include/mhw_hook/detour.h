@@ -6,20 +6,19 @@
 //    [slot +  0..13] : FF 25 00 00 00 00 <u64 detourFn>  (14B abs relay)
 //    [slot + 16..  ] : Callable original/chained trampoline
 //
-//  Supports two complementary usage patterns on the same engine instance:
-//    1. Batch arena mode (`PrepareBatch` + `SealAndActivateBatch`):
-//       All hooks share page 0 (4 KB) sealed once as PAGE_EXECUTE_READ,
-//       with expected-bytes atomic CAS + full rollback/unseal on race.
-//       Supports 5..16B instruction-boundary prologues with E8 rel32 relocation.
-//    2. Standalone W^X page mode (`InstallStandalone5`):
-//       Installs a single 5-byte chained detour in its own isolated 4 KB
-//       PAGE_EXECUTE_READ page from the pre-reserved pool (or near fallback),
-//       publishing `*origSlotToPublish` atomically BEFORE patching `site`.
+//  Features:
+//    - Real x64 instruction-boundary decoder & RIP-relative prologue relocator
+//      (`[rip+disp32]`, `E8`/`E9` rel32, `0F 8x` Jcc rel32, `EB`/`7x` rel8)
+//    - Dynamic, auto-growing +-2GB W^X arena pools (zero fixed hook count cap;
+//      scales transparently from 1 hook to 500+ hooks across multiple waves)
+//    - DEP-safe CAS rollback (never unseals or wipes pages exposed to CPU)
+//    - Transparent `E9` / `FF 25` multi-plugin chaining & overwrite detection
 // ============================================================================
 
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 namespace mhw_hook {
 
@@ -30,11 +29,22 @@ void EmitAbsJmp14(std::uint8_t* dst, std::uintptr_t target) noexcept;
 bool ResolveExistingDetourTarget(std::uintptr_t  site,
                                  std::uintptr_t& outTarget) noexcept;
 
+// Relocates `srcLen` bytes of x64 instructions starting at `srcAddr` into `dstBuf`
+// (executing at `dstAddr`). Validates exact instruction boundaries and rewrites
+// RIP-relative ModRM `[rip+disp32]`, `E8`/`E9` rel32, `0F 8x` Jcc rel32, and
+// `EB`/`7x` rel8 branches. Returns total bytes written into `dstBuf`, or 0 on error.
+std::size_t RelocatePrologueX64(std::uintptr_t      srcAddr,
+                                const std::uint8_t* srcBytes,
+                                std::size_t         srcLen,
+                                std::uintptr_t      dstAddr,
+                                std::uint8_t*       dstBuf,
+                                std::size_t         dstCap) noexcept;
+
 // Detects whether `site` was overwritten by vanilla bytes or an unchained E9 hook
 // (whose trampoline at target+16 holds `expected5` instead of chaining to `ourRelay`).
-bool WasUnchainedOverwrite5(std::uintptr_t      site,
-                            std::uintptr_t      ourRelay,
-                            const std::uint8_t  expected5[5]) noexcept;
+bool WasUnchainedOverwrite5(std::uintptr_t     site,
+                            std::uintptr_t     ourRelay,
+                            const std::uint8_t expected5[5]) noexcept;
 
 struct DetourInfo {
     bool           ok            = false;
@@ -46,9 +56,9 @@ struct DetourInfo {
 
 class DetourEngine {
 public:
-    static constexpr std::size_t kMaxBatchDetours      = 32U;
-    static constexpr std::size_t kMaxStandaloneDetours = 15U;
-    static constexpr std::size_t kDefaultPoolPages     = 16U; // 64 KB total (1 batch page + 15 standalone pages)
+    // Default initial pool hint (16 pages = 64 KB). Additional 128 KB chunks are
+    // reserved automatically on demand -- there is no hard upper limit on hook count.
+    static constexpr std::size_t kDefaultPoolPages = 16U;
 
     DetourEngine() noexcept = default;
     ~DetourEngine() noexcept = default;
@@ -56,27 +66,28 @@ public:
     DetourEngine(const DetourEngine&)            = delete;
     DetourEngine& operator=(const DetourEngine&) = delete;
 
-    // Pre-reserves a W^X page pool within +-2GB of [moduleLo, moduleHi)
-    // and commits page 0 (RW) for batch detours.
-    // `poolPages` is clamped to [1, 16].
+    // Pre-reserves an initial W^X page pool within +-2GB of [moduleLo, moduleHi)
+    // and commits an initial 4 KB RW page for batch detours.
+    // Calling Init() is optional; PrepareBatch / InstallStandalone5 auto-grow arenas as needed.
     bool Init(std::uintptr_t moduleLo,
               std::uintptr_t moduleHi,
-              std::size_t    poolPages = kDefaultPoolPages) noexcept;
+              std::size_t    initialPoolPages = kDefaultPoolPages) noexcept;
 
-    // Same as Init(), except page 0 is NOT committed up front (for standalone-only mods
-    // such as mhw_overlay that want every detour on its own isolated 4KB page).
+    // Pre-reserves an initial pool without committing a batch page up front
+    // (for standalone-only mods such as mhw_overlay).
     bool InitPoolOnly(std::uintptr_t moduleLo,
                       std::uintptr_t moduleHi,
-                      std::size_t    poolPages = 4U) noexcept;
+                      std::size_t    initialPoolPages = 4U) noexcept;
 
     std::uintptr_t PoolBase()  const noexcept;
-    std::uintptr_t ArenaBase() const noexcept; // Page 0 base (0 if InitPoolOnly)
+    std::uintptr_t ArenaBase() const noexcept; // First batch page base (0 if none committed)
 
-    // Resets all prepared (unsealed) batch detours so startup can retry cleanly.
+    // Resets all prepared (unsealed) batch detours in the current pending wave.
     void ResetUnsealedBatch() noexcept;
 
-    // Prepares a 5..16-byte detour in batch page 0 (unsealed).
-    // - Automatically relocates displaced `E8 rel32` CALL instructions in prologue.
+    // Prepares a 5..16-byte detour in the current unsealed batch wave.
+    // - Auto-commits additional 4 KB batch pages and 128 KB arenas as needed (no hook count cap).
+    // - Relocates RIP-relative / branch instructions via RelocatePrologueX64.
     // - Automatically chains if another plugin already installed `E9` or `FF 25` at `site`.
     // - When `require8ByteAligned == true`, enforces `(site & 7) == 0` and `prologueLen <= 8`.
     bool PrepareBatch(std::uintptr_t      site,
@@ -87,14 +98,16 @@ public:
                       bool                require8ByteAligned = false,
                       DetourInfo*         outInfo = nullptr) noexcept;
 
-    // Seals batch page 0 as PAGE_EXECUTE_READ and atomically activates all prepared detours.
-    // If any site fails expected-bytes CAS (e.g. concurrent plugin hook), rolls back already-
-    // activated batch entries AND unseals/resets page 0 cleanly so caller can retry & chain.
+    // Seals all unsealed batch pages as PAGE_EXECUTE_READ and atomically activates all
+    // prepared detours in the current wave. Supports multiple sequential waves.
+    // On CAS race: rolls back any already-patched entries; if any hook was briefly live,
+    // retires those sealed pages permanently (zero DEP / UAF window) and clears the pending
+    // wave so the caller can immediately retry on fresh RW pages.
     bool SealAndActivateBatch() noexcept;
 
     // Installs a single 5-byte chained detour in its own isolated 4 KB PAGE_EXECUTE_READ page.
-    // Atomically publishes trampoline into `*origSlotToPublish` BEFORE patching `site`
-    // (restoring previous value and releasing page if CAS fails).
+    // Auto-grows arenas as needed (no hook count cap). Atomically publishes trampoline into
+    // `*origSlotToPublish` BEFORE patching `site` (restoring prior value if CAS fails).
     bool InstallStandalone5(std::uintptr_t     site,
                             void*              detourFn,
                             void**             origSlotToPublish,
@@ -106,6 +119,18 @@ public:
     void RemoveAll() noexcept;
 
 private:
+    struct ArenaChunk {
+        std::uintptr_t base      = 0U;
+        std::size_t    pageCount = 0U; // up to 32 (128 KB)
+        std::uint32_t  usedMask  = 0U;
+    };
+
+    struct BatchPage {
+        std::uintptr_t addr   = 0U;
+        std::size_t    used   = 0U;
+        bool           sealed = false;
+    };
+
     struct Entry {
         bool           valid             = false;
         bool           active            = false;
@@ -118,22 +143,21 @@ private:
         std::uint8_t   patchBytes[16]{};
     };
 
-    std::uintptr_t AllocPoolPageLocked(std::uintptr_t site) noexcept;
+    bool           EnsureModuleBoundsLocked() noexcept;
+    bool           ReserveArenaChunkLocked(std::uintptr_t siteHint, std::size_t pages) noexcept;
+    std::uintptr_t AllocPageForSiteLocked(std::uintptr_t site, bool& outFromPool) noexcept;
     void           ReleaseStandalonePageLocked(std::uintptr_t page, bool fromPool) noexcept;
+    BatchPage*     AcquireBatchPageLocked(std::uintptr_t site, std::size_t neededBytes) noexcept;
 
-    mutable std::mutex mx_;
-    std::uintptr_t     moduleLo_      = 0U;
-    std::uintptr_t     moduleHi_      = 0U;
-    std::uintptr_t     poolBase_      = 0U;
-    std::size_t        poolPages_     = 0U;
-    std::uint32_t      poolMask_      = 0U;
-    std::uintptr_t     batchArena_    = 0U;
-    std::size_t        batchUsed_     = 0U;
-    bool               batchSealed_   = false;
-    Entry              batch_[kMaxBatchDetours]{};
-    std::size_t        batchCount_    = 0U;
-    Entry              standalone_[kMaxStandaloneDetours]{};
-    std::size_t        standaloneCount_ = 0U;
+    mutable std::mutex      mx_;
+    std::uintptr_t          moduleLo_ = 0U;
+    std::uintptr_t          moduleHi_ = 0U;
+    std::vector<ArenaChunk> arenas_;
+    std::vector<BatchPage>  pendingBatchPages_;
+    std::vector<BatchPage>  sealedBatchPages_;
+    std::vector<Entry>      pendingBatch_;
+    std::vector<Entry>      activeBatch_;
+    std::vector<Entry>      standalone_;
 };
 
 } // namespace mhw_hook

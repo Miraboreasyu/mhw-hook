@@ -10,6 +10,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace mhw_hook {
@@ -22,59 +23,102 @@ int HexNibble(char c) noexcept {
     return -1;
 }
 
+std::size_t AlignUpPage(std::size_t n) noexcept {
+    return (n + (kPageSize - 1U)) & ~(kPageSize - 1U);
+}
+
 } // namespace
+
+bool CtxArena::AllocateChunkLocked(std::size_t minSize) noexcept {
+    if (!moduleLo_ || moduleHi_ <= moduleLo_) {
+        if (!GetModuleBounds(nullptr, moduleLo_, moduleHi_)) return false;
+    }
+    const std::size_t sz = AlignUpPage((std::max)(defaultChunkSize_, minSize));
+    const std::uintptr_t mem = ReserveNearModule(
+        moduleLo_, moduleHi_, sz, /*commit=*/true, /*executable=*/true);
+    if (!mem) return false;
+    std::memset(reinterpret_cast<void*>(mem), 0xCC, sz);
+
+    Chunk ch{};
+    ch.base   = mem;
+    ch.cap    = sz;
+    ch.used   = 0U;
+    ch.sealed = false;
+    chunks_.push_back(ch);
+    return true;
+}
 
 bool CtxArena::Init(std::uintptr_t moduleLo,
                     std::uintptr_t moduleHi,
                     std::size_t    size) noexcept {
     std::lock_guard<std::mutex> lk(mx_);
-    if (base_) return true;
+    if (!chunks_.empty()) return true;
     if (!moduleLo || moduleHi <= moduleLo || size == 0U) return false;
 
-    const std::uintptr_t mem = ReserveNearModule(
-        moduleLo, moduleHi, size, /*commit=*/true, /*executable=*/true);
-    if (!mem) return false;
-
-    base_   = mem;
-    cap_    = size;
-    used_   = 0U;
-    sealed_ = false;
-    std::memset(reinterpret_cast<void*>(base_), 0xCC, cap_);
-    return true;
+    moduleLo_         = moduleLo;
+    moduleHi_         = moduleHi;
+    defaultChunkSize_ = AlignUpPage(size);
+    sealed_           = false;
+    return AllocateChunkLocked(defaultChunkSize_);
 }
 
 bool CtxArena::SealExecuteRead() noexcept {
     std::lock_guard<std::mutex> lk(mx_);
-    if (!base_ || sealed_) return base_ != 0U;
-    if (!ProtectExecuteRead(base_, cap_)) return false;
+    if (chunks_.empty()) return false;
+    if (sealed_) return true;
+    for (Chunk& ch : chunks_) {
+        if (ch.base && !ch.sealed) {
+            if (!ProtectExecuteRead(ch.base, ch.cap)) return false;
+            ch.sealed = true;
+        }
+    }
     sealed_ = true;
     return true;
 }
 
 std::uintptr_t CtxArena::Base() const noexcept {
     std::lock_guard<std::mutex> lk(mx_);
-    return base_;
+    return chunks_.empty() ? 0U : chunks_[0].base;
 }
 
 std::size_t CtxArena::Used() const noexcept {
     std::lock_guard<std::mutex> lk(mx_);
-    return used_;
+    std::size_t total = 0U;
+    for (const Chunk& ch : chunks_) total += ch.used;
+    return total;
 }
 
 std::size_t CtxArena::Capacity() const noexcept {
     std::lock_guard<std::mutex> lk(mx_);
-    return cap_;
+    std::size_t total = 0U;
+    for (const Chunk& ch : chunks_) total += ch.cap;
+    return total;
 }
 
 std::uintptr_t CtxArena::Commit(const Emitter& e) noexcept {
     std::lock_guard<std::mutex> lk(mx_);
-    if (!base_ || sealed_ || e.size() == 0U) return 0U;
-    const std::size_t at = (used_ + 15U) & ~std::size_t(15U);
-    if (at > cap_ || e.size() > cap_ - at) return 0U;
-    std::memcpy(reinterpret_cast<void*>(base_ + at), e.bytes().data(), e.size());
-    used_ = at + e.size();
-    ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(base_ + at), e.size());
-    return base_ + at;
+    if (sealed_ || e.size() == 0U) return 0U;
+
+    Chunk* target = nullptr;
+    for (Chunk& ch : chunks_) {
+        if (ch.sealed || !ch.base) continue;
+        const std::size_t at = (ch.used + 15U) & ~std::size_t(15U);
+        if (at <= ch.cap && e.size() <= ch.cap - at) {
+            target = &ch;
+            break;
+        }
+    }
+    if (!target) {
+        if (!AllocateChunkLocked(e.size())) return 0U;
+        target = &chunks_.back();
+    }
+
+    const std::size_t at = (target->used + 15U) & ~std::size_t(15U);
+    if (at > target->cap || e.size() > target->cap - at) return 0U;
+    std::memcpy(reinterpret_cast<void*>(target->base + at), e.bytes().data(), e.size());
+    target->used = at + e.size();
+    ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(target->base + at), e.size());
+    return target->base + at;
 }
 
 bool CtxArena::PatchJump(std::uintptr_t site, std::size_t len, std::uintptr_t stub) noexcept {

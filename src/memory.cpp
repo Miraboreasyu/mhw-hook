@@ -14,6 +14,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 
 namespace mhw_hook {
 namespace {
@@ -21,6 +22,41 @@ namespace {
 constexpr int kMaxScanIters   = 65536;
 constexpr int kMaxRegionTries = 64;
 constexpr int kMaxOsProbes    = 32;
+constexpr int kMaxPatchTries  = 3;
+
+// Process-scoped Win32 named mutex shared across all DLLs in the same process that link mhw_hook.
+// Serializes VirtualProtect(RWX) -> patch -> VirtualProtect(oldProt) on shared 4KB .text pages so
+// two plugins booting concurrently cannot clobber each other's oldProt or leave a page RWX.
+HANDLE GetProcessPatchMutex() noexcept {
+    static HANDLE s_mtx = []() noexcept -> HANDLE {
+        wchar_t name[64]{};
+        std::swprintf(name, sizeof(name) / sizeof(name[0]),
+                      L"Local\\mhw_hook_vp_%lu", static_cast<unsigned long>(::GetCurrentProcessId()));
+        return ::CreateMutexW(nullptr, FALSE, name);
+    }();
+    return s_mtx;
+}
+
+class ScopedProcessPatchLock {
+public:
+    ScopedProcessPatchLock() noexcept : h_(GetProcessPatchMutex()) {
+        if (h_) {
+            const DWORD w = ::WaitForSingleObject(h_, 2000U);
+            acquired_ = (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED);
+        }
+    }
+    ~ScopedProcessPatchLock() noexcept {
+        if (acquired_ && h_) {
+            ::ReleaseMutex(h_);
+        }
+    }
+    ScopedProcessPatchLock(const ScopedProcessPatchLock&)            = delete;
+    ScopedProcessPatchLock& operator=(const ScopedProcessPatchLock&) = delete;
+
+private:
+    HANDLE h_        = nullptr;
+    bool   acquired_ = false;
+};
 
 std::uintptr_t TryAllocRegionAt(std::uintptr_t addr,
                                 std::size_t    size,
@@ -425,17 +461,23 @@ bool CheckBytesSEH(std::uintptr_t addr, const std::uint8_t* expected, std::size_
 
 bool WriteCodeBytes(std::uintptr_t addr, const void* bytes, std::size_t len) noexcept {
     if (!IsCanonicalUserPtr(addr) || !bytes || len == 0U) return false;
-    DWORD oldProt = 0;
-    if (!::VirtualProtect(reinterpret_cast<void*>(addr), len, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        return false;
+    ScopedProcessPatchLock lock;
+    for (int attempt = 0; attempt < kMaxPatchTries; ++attempt) {
+        DWORD oldProt = 0;
+        if (!::VirtualProtect(reinterpret_cast<void*>(addr), len, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            return false;
+        }
+        const bool ok = WriteBytesRawSEH(addr, bytes, len);
+        DWORD tmp = 0;
+        ::VirtualProtect(reinterpret_cast<void*>(addr), len, oldProt, &tmp);
+        if (ok) {
+            ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(addr), len);
+            return true;
+        }
+        ::_mm_pause();
+        ::Sleep(0);
     }
-    const bool ok = WriteBytesRawSEH(addr, bytes, len);
-    DWORD tmp = 0;
-    ::VirtualProtect(reinterpret_cast<void*>(addr), len, oldProt, &tmp);
-    if (ok) {
-        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(addr), len);
-    }
-    return ok;
+    return false;
 }
 
 bool CompareAndPatchBytes(std::uintptr_t      addr,
@@ -457,26 +499,41 @@ bool CompareAndPatchBytes(std::uintptr_t      addr,
     const std::uintptr_t protBase = fits8 ? base8 : (fits16 ? base16 : addr);
     const std::size_t    protLen  = fits8 ? 8U : (fits16 ? 16U : len);
 
-    DWORD oldProt = 0;
-    if (!::VirtualProtect(reinterpret_cast<void*>(protBase), protLen, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        return false;
-    }
+    ScopedProcessPatchLock lock;
+    for (int attempt = 0; attempt < kMaxPatchTries; ++attempt) {
+        // Fast check before flipping protection: if live bytes already mismatch expected, fail immediately.
+        if (!CheckBytesSEH(addr, expected, len)) {
+            return false;
+        }
 
-    bool patched = false;
-    if (fits8) {
-        patched = CompareAndPatch8SEH(base8, off8, expected, desired, len);
-    } else if (fits16) {
-        patched = CompareAndPatch16SEH(base16, off16, expected, desired, len);
-    } else {
-        patched = CompareAndPatchFallbackSEH(addr, expected, desired, len);
-    }
+        DWORD oldProt = 0;
+        if (!::VirtualProtect(reinterpret_cast<void*>(protBase), protLen, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            return false;
+        }
 
-    DWORD tmp = 0;
-    ::VirtualProtect(reinterpret_cast<void*>(protBase), protLen, oldProt, &tmp);
-    if (patched) {
-        ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(protBase), protLen);
+        bool patched = false;
+        if (fits8) {
+            patched = CompareAndPatch8SEH(base8, off8, expected, desired, len);
+        } else if (fits16) {
+            patched = CompareAndPatch16SEH(base16, off16, expected, desired, len);
+        } else {
+            patched = CompareAndPatchFallbackSEH(addr, expected, desired, len);
+        }
+
+        DWORD tmp = 0;
+        ::VirtualProtect(reinterpret_cast<void*>(protBase), protLen, oldProt, &tmp);
+        if (patched) {
+            ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(protBase), protLen);
+            return true;
+        }
+        // If live bytes no longer match expected, this is a true CAS mismatch (not a third-party AV flip).
+        if (!CheckBytesSEH(addr, expected, len)) {
+            return false;
+        }
+        ::_mm_pause();
+        ::Sleep(0);
     }
-    return patched;
+    return false;
 }
 
 void FormatSiteErrorSEH(std::uintptr_t site,

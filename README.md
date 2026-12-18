@@ -6,9 +6,9 @@ Lightweight, zero-dependency C++17 static hook library for x64 Windows game mods
 
 | Header | Source | Responsibility |
 | :--- | :--- | :--- |
-| `include/mhw_hook/memory.h` | `src/memory.cpp` | Upward-first `+-2GB` near-region VA allocator (`AllocationBase` leapfrogging, 64 KB alignment, bounded scans), PE bounds, SEH probes, W^X page helpers, 8B/16B atomic CAS code patching |
-| `include/mhw_hook/detour.h` | `src/detour.cpp` | Strict W^X `DetourEngine` supporting both batch-arena detours (5..16B prologues, `E8` rel32 relocation, CAS rollback/unseal) and isolated per-page standalone 5B detours, with transparent `E9` / `FF 25` chaining and unchained-overwrite detection |
-| `include/mhw_hook/ctx_hook.h` | `src/ctx_hook.cpp` | Mid-function context hooks (`CtxArena`, `Emitter`, GPR+RFLAGS+XMM0-5 save/restore), atomic `E8` call-site gates, and IDA-style pattern scanning |
+| `include/mhw_hook/memory.h` | `src/memory.cpp` | Upward-first `+-2GB` near-region VA allocator (`AllocationBase` leapfrogging, 64 KB alignment, bounded scans), PE bounds, SEH probes, W^X page helpers, cross-DLL serialized `VirtualProtect` + 8B/16B atomic CAS code patching |
+| `include/mhw_hook/detour.h` | `src/detour.cpp` | Strict W^X `DetourEngine` with unbounded dynamic multi-arena pools (scales seamlessly to 500+ hooks across multiple waves), real x64 instruction-boundary decoder & RIP-relative relocator (`RelocatePrologueX64`), DEP-safe CAS rollback, isolated standalone 5B pages, transparent `E9` / `FF 25` chaining, and overwrite detection |
+| `include/mhw_hook/ctx_hook.h` | `src/ctx_hook.cpp` | Auto-growing `CtxArena` for mid-function context hooks (`Emitter`, GPR+RFLAGS+XMM0-5 save/restore), atomic `E8` call-site gates, and IDA-style pattern scanning |
 
 ## Submodule Integration
 

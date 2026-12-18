@@ -1,11 +1,9 @@
 #pragma once
 // ============================================================================
 //  mhw_hook::ctx_hook -- Mid-Function Context Hooks, Machine-Code Emitter,
-//                       Call-Site Gates & Pattern Scanning
+//                        Call-Site Gates & Pattern Scanning
 //
-//  Designed for CT-style / mid-function hooks (e.g. auto_quest_start,
-//  lobby_auto, debug_hitbox, probes) backed by the unified upward-first
-//  +-2GB near allocator in mhw_hook::memory.
+//  Auto-growing +-2GB near-region arena backed by mhw_hook::memory.
 // ============================================================================
 
 #include <cstddef>
@@ -63,7 +61,7 @@ private:
     std::vector<std::uint8_t> buf_;
 };
 
-// Near-2GB arena for custom stubs, mid-function context hooks, and call gates.
+// Auto-growing near-2GB arena for custom stubs, mid-function context hooks, and call gates.
 class CtxArena {
 public:
     CtxArena() noexcept = default;
@@ -72,21 +70,22 @@ public:
     CtxArena(const CtxArena&)            = delete;
     CtxArena& operator=(const CtxArena&) = delete;
 
-    // Allocates `size` bytes within +-2GB of [moduleLo, moduleHi) using upward-first scan.
-    // Note: CtxArena remains writable while emitting stubs; call SealExecuteRead() after
-    // installing all stubs if strict W^X is desired.
+    // Allocates an initial chunk of `size` bytes within +-2GB of [moduleLo, moduleHi)
+    // using upward-first scan. Additional chunks are allocated automatically if Commit()
+    // exceeds capacity while unsealed.
     bool Init(std::uintptr_t moduleLo,
               std::uintptr_t moduleHi,
               std::size_t    size = 0x4000U) noexcept;
 
-    // Optionally seals the arena as PAGE_EXECUTE_READ (strict W^X) after all stubs are committed.
+    // Optionally seals all allocated chunks as PAGE_EXECUTE_READ (strict W^X).
     bool SealExecuteRead() noexcept;
 
-    std::uintptr_t Base() const noexcept;
-    std::size_t    Used() const noexcept;
+    std::uintptr_t Base()     const noexcept;
+    std::size_t    Used()     const noexcept;
     std::size_t    Capacity() const noexcept;
 
-    // Copies `e.bytes()` into the arena (16-byte aligned), flushes I-cache, returns stub VA (0 on failure).
+    // Copies `e.bytes()` into the arena (16-byte aligned, auto-growing on demand),
+    // flushes I-cache, and returns stub VA (0 on failure).
     std::uintptr_t Commit(const Emitter& e) noexcept;
 
     // Patches `len` (>= 5) bytes at `site` with `E9 rel32` to `stub` + `0x90` NOP padding.
@@ -109,20 +108,29 @@ public:
     // Call-site gate on a 5-byte `E8 rel32` CALL instruction:
     // Skips the call when `(!enabled || *enabled != 0) && (*flag == skipWhen)`
     // (optionally writing `setOnSkip` to `*flag` when `setOnSkip >= 0`).
-    // Tracks active callers in `inflight` if non-null so runtime unload can drain cleanly.
-    bool InstallCallGate(std::uintptr_t          site,
-                         volatile std::int32_t*  flag,
-                         std::int32_t            skipWhen,
-                         std::int32_t            setOnSkip,
-                         volatile std::int32_t*  enabled = nullptr,
-                         volatile std::int32_t*  inflight = nullptr) noexcept;
+    bool InstallCallGate(std::uintptr_t         site,
+                         volatile std::int32_t* flag,
+                         std::int32_t           skipWhen,
+                         std::int32_t           setOnSkip,
+                         volatile std::int32_t* enabled = nullptr,
+                         volatile std::int32_t* inflight = nullptr) noexcept;
 
 private:
+    struct Chunk {
+        std::uintptr_t base   = 0U;
+        std::size_t    cap    = 0U;
+        std::size_t    used   = 0U;
+        bool           sealed = false;
+    };
+
+    bool AllocateChunkLocked(std::size_t minSize) noexcept;
+
     mutable std::mutex mx_;
-    std::uintptr_t     base_   = 0U;
-    std::size_t        cap_    = 0U;
-    std::size_t        used_   = 0U;
-    bool               sealed_ = false;
+    std::uintptr_t     moduleLo_         = 0U;
+    std::uintptr_t     moduleHi_         = 0U;
+    std::size_t        defaultChunkSize_ = 0x4000U;
+    bool               sealed_           = false;
+    std::vector<Chunk> chunks_;
 };
 
 // Scans `[begin, begin + len)` for an IDA-style hex byte pattern such as "48 8B CB ?? 50".

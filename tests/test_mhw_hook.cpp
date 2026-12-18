@@ -11,9 +11,11 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -420,6 +422,278 @@ bool Test6_CtxHookCallGateAndPattern() {
     return true;
 }
 
+// ============================================================================
+//  Test 7: Real x64 relocator (no false 0xE8, [rip+disp32], rel8, split reject)
+// ============================================================================
+void* g_relocOrigNoFalseE8 = nullptr;
+void* g_relocOrigRipData   = nullptr;
+void* g_relocOrigJcc       = nullptr;
+
+int __fastcall Detour_RelocAdd1(int x) {
+    return reinterpret_cast<IntFn>(g_relocOrigNoFalseE8)(x) + 1;
+}
+int __fastcall Detour_RipDataAdd2(int x) {
+    return reinterpret_cast<IntFn>(g_relocOrigRipData)(x) + 2;
+}
+int __fastcall Detour_JccAdd3(int x) {
+    return reinterpret_cast<IntFn>(g_relocOrigJcc)(x) + 3;
+}
+
+bool Test7_X64RelocatorAndNoFalseE8() {
+    std::uintptr_t base = 0U, end = 0U;
+    EXPECT_TRUE(mhw_hook::GetModuleBounds(nullptr, base, end));
+    std::uint8_t* scratch = AllocExecScratch(base, end);
+    EXPECT_TRUE(scratch != nullptr);
+
+    // 1. False-0xE8 test: 8-byte prologue where byte [len - 5] == 0xE8 inside `sub rsp, 0xE8`!
+    //    48 81 EC E8 00 00 00   sub rsp, 0xE8  (7B; byte [3] == 0xE8!)
+    //    90                     nop            (1B; total 8B, so byte [8-5] == 0xE8!)
+    //    48 81 C4 E8 00 00 00   add rsp, 0xE8
+    //    8D 41 09               lea eax, [rcx+9]
+    //    C3                     ret
+    std::uint8_t* fnFalseE8 = scratch + 0x000;
+    const std::uint8_t codeFalseE8[19]{
+        0x48, 0x81, 0xEC, 0xE8, 0x00, 0x00, 0x00, 0x90,
+        0x48, 0x81, 0xC4, 0xE8, 0x00, 0x00, 0x00,
+        0x8D, 0x41, 0x09, 0xC3
+    };
+    std::memcpy(fnFalseE8, codeFalseE8, sizeof(codeFalseE8));
+
+    // 2. RIP-relative ModRM test: `mov eax, dword ptr [rip + disp32]; add eax, ecx; ret`
+    auto* dataSlot = reinterpret_cast<std::int32_t*>(scratch + 0x200);
+    *dataSlot = 77;
+    std::uint8_t* fnRip = scratch + 0x040;
+    std::uint8_t codeRip[9]{ 0x8B, 0x05, 0, 0, 0, 0, 0x01, 0xC8, 0xC3 };
+    const auto ripDisp = static_cast<std::int32_t>(
+        reinterpret_cast<std::intptr_t>(dataSlot) - reinterpret_cast<std::intptr_t>(fnRip + 6U));
+    std::memcpy(codeRip + 2U, &ripDisp, 4U);
+    std::memcpy(fnRip, codeRip, sizeof(codeRip));
+
+    // 3. Conditional rel8 Jcc test:
+    //    85 C9        test ecx, ecx   (2B)
+    //    75 06        jne +6 (-> +10) (2B)
+    //    B8 0A 00 00 00 mov eax, 10   (5B) -> total 9B prologue (splits cleanly at 9B!)
+    //    C3           ret             (+9)
+    //    B8 14 00 00 00 mov eax, 20   (+10)
+    //    C3           ret
+    std::uint8_t* fnJcc = scratch + 0x080;
+    const std::uint8_t codeJcc[16]{
+        0x85, 0xC9, 0x75, 0x06,
+        0xB8, 0x0A, 0x00, 0x00, 0x00,
+        0xC3,
+        0xB8, 0x14, 0x00, 0x00, 0x00,
+        0xC3
+    };
+    std::memcpy(fnJcc, codeJcc, sizeof(codeJcc));
+    ::FlushInstructionCache(::GetCurrentProcess(), scratch, mhw_hook::kPageSize);
+
+    // Split instruction boundary check: 6 bytes of codeFalseE8 splits the 7-byte `sub rsp, 0xE8`.
+    std::uint8_t tmpOut[64]{};
+    EXPECT_TRUE(mhw_hook::RelocatePrologueX64(
+        reinterpret_cast<std::uintptr_t>(fnFalseE8), codeFalseE8, 6U,
+        reinterpret_cast<std::uintptr_t>(fnFalseE8) + 0x1000U, tmpOut, sizeof(tmpOut)) == 0U);
+
+    mhw_hook::DetourEngine eng;
+    EXPECT_TRUE(eng.Init(reinterpret_cast<std::uintptr_t>(scratch),
+                         reinterpret_cast<std::uintptr_t>(scratch + mhw_hook::kPageSize)));
+    EXPECT_TRUE(eng.PrepareBatch(reinterpret_cast<std::uintptr_t>(fnFalseE8), 8U,
+                                 reinterpret_cast<void*>(&Detour_RelocAdd1), &g_relocOrigNoFalseE8, codeFalseE8));
+    EXPECT_TRUE(eng.PrepareBatch(reinterpret_cast<std::uintptr_t>(fnRip), 6U,
+                                 reinterpret_cast<void*>(&Detour_RipDataAdd2), &g_relocOrigRipData, codeRip));
+    EXPECT_TRUE(eng.PrepareBatch(reinterpret_cast<std::uintptr_t>(fnJcc), 9U,
+                                 reinterpret_cast<void*>(&Detour_JccAdd3), &g_relocOrigJcc, codeJcc));
+    EXPECT_TRUE(eng.SealAndActivateBatch());
+
+    EXPECT_TRUE(reinterpret_cast<IntFn>(fnFalseE8)(5) == 15); // (5+9)+1
+    EXPECT_TRUE(reinterpret_cast<IntFn>(fnRip)(10) == 89);    // (77+10)+2
+    EXPECT_TRUE(reinterpret_cast<IntFn>(fnJcc)(0) == 13);     // 10+3 (fallthrough)
+    EXPECT_TRUE(reinterpret_cast<IntFn>(fnJcc)(1) == 23);     // 20+3 (relocated JNE taken!)
+
+    eng.RemoveAll();
+    mhw_hook::ReleaseRegion(reinterpret_cast<std::uintptr_t>(scratch));
+    return true;
+}
+
+// ============================================================================
+//  Test 8: Unbounded scale (512+ batch detours across auto-grown pages + wave 2)
+// ============================================================================
+constexpr std::size_t kScaleCount = 528U;
+void* g_scaleOrigs[kScaleCount]{};
+std::atomic<int> g_scaleHits{ 0 };
+
+int __fastcall Detour_ScaleShared(int x) {
+    g_scaleHits.fetch_add(1, std::memory_order_relaxed);
+    return x + 1000;
+}
+
+bool Test8_Scale512BatchAndMultiWave() {
+    std::uintptr_t base = 0U, end = 0U;
+    EXPECT_TRUE(mhw_hook::GetModuleBounds(nullptr, base, end));
+
+    // Allocate 32 KB executable scratch (528 functions * 32B stride = 16,896 B)
+    const std::size_t scratchSz = 0x8000U;
+    const std::uintptr_t mem = mhw_hook::ReserveNearModule(base, end, scratchSz, true, true);
+    EXPECT_TRUE(mem != 0U);
+    auto* scratch = reinterpret_cast<std::uint8_t*>(mem);
+    std::memset(scratch, 0xCC, scratchSz);
+
+    const std::uint8_t fnCode[8]{ 0xB8, 0x05, 0x00, 0x00, 0x00, 0x01, 0xC8, 0xC3 }; // x + 5
+    for (std::size_t i = 0U; i < kScaleCount; ++i) {
+        std::memcpy(scratch + i * 32U, fnCode, sizeof(fnCode));
+    }
+    ::FlushInstructionCache(::GetCurrentProcess(), scratch, scratchSz);
+
+    // Start with just 1 initial pool page so BOTH page growth and chunk growth are exercised!
+    mhw_hook::DetourEngine eng;
+    EXPECT_TRUE(eng.Init(mem, mem + scratchSz, /*initialPoolPages=*/1U));
+
+    // Wave 1: 512 batch hooks (spans >8 auto-committed 4KB W^X pages across multiple arenas!)
+    for (std::size_t i = 0U; i < 512U; ++i) {
+        EXPECT_TRUE(eng.PrepareBatch(
+            mem + i * 32U, 5U, reinterpret_cast<void*>(&Detour_ScaleShared), &g_scaleOrigs[i], fnCode));
+    }
+    EXPECT_TRUE(eng.SealAndActivateBatch());
+
+    // Wave 2: 16 more batch hooks on the same DetourEngine after Wave 1 is already sealed!
+    for (std::size_t i = 512U; i < kScaleCount; ++i) {
+        EXPECT_TRUE(eng.PrepareBatch(
+            mem + i * 32U, 5U, reinterpret_cast<void*>(&Detour_ScaleShared), &g_scaleOrigs[i], fnCode));
+    }
+    EXPECT_TRUE(eng.SealAndActivateBatch());
+
+    g_scaleHits.store(0, std::memory_order_relaxed);
+    for (std::size_t idx : { std::size_t(0), std::size_t(63), std::size_t(64),
+                             std::size_t(255), std::size_t(511), std::size_t(527) }) {
+        auto f = reinterpret_cast<IntFn>(mem + idx * 32U);
+        EXPECT_TRUE(f(7) == 1007);
+        // Also verify every original trampoline is callable and strictly RX!
+        auto orig = reinterpret_cast<IntFn>(g_scaleOrigs[idx]);
+        EXPECT_TRUE(orig(7) == 12);
+        MEMORY_BASIC_INFORMATION mbi{};
+        EXPECT_TRUE(::VirtualQuery(g_scaleOrigs[idx], &mbi, sizeof(mbi)) != 0U);
+        EXPECT_TRUE(mbi.Protect == PAGE_EXECUTE_READ);
+    }
+    EXPECT_TRUE(g_scaleHits.load(std::memory_order_relaxed) == 6);
+
+    eng.RemoveAll();
+    for (std::size_t i = 0U; i < kScaleCount; ++i) {
+        EXPECT_TRUE(std::memcmp(scratch + i * 32U, fnCode, 5U) == 0);
+    }
+    mhw_hook::ReleaseRegion(mem);
+    return true;
+}
+
+// ============================================================================
+//  Test 9: DEP-safe rollback (retired page stays RX) + 8-thread concurrent VirtualProtect
+// ============================================================================
+bool Test9_DepSafeRollbackAndConcurrentPatch() {
+    std::uintptr_t base = 0U, end = 0U;
+    EXPECT_TRUE(mhw_hook::GetModuleBounds(nullptr, base, end));
+    std::uint8_t* scratch = AllocExecScratch(base, end);
+    EXPECT_TRUE(scratch != nullptr);
+
+    std::uint8_t* fn0 = scratch + 0x000;
+    std::uint8_t* fn1 = scratch + 0x040;
+    const std::uint8_t code[8]{ 0xB8, 0x02, 0x00, 0x00, 0x00, 0x01, 0xC8, 0xC3 };
+    std::memcpy(fn0, code, sizeof(code));
+    std::memcpy(fn1, code, sizeof(code));
+    ::FlushInstructionCache(::GetCurrentProcess(), scratch, mhw_hook::kPageSize);
+
+    mhw_hook::DetourEngine eng;
+    EXPECT_TRUE(eng.Init(reinterpret_cast<std::uintptr_t>(scratch),
+                         reinterpret_cast<std::uintptr_t>(scratch + mhw_hook::kPageSize), 4U));
+    void* orig0 = nullptr;
+    void* orig1 = nullptr;
+    mhw_hook::DetourInfo info0{};
+    EXPECT_TRUE(eng.PrepareBatch(reinterpret_cast<std::uintptr_t>(fn0), 5U,
+                                 reinterpret_cast<void*>(&Detour_ChainA), &orig0, code, false, &info0));
+    EXPECT_TRUE(eng.PrepareBatch(reinterpret_cast<std::uintptr_t>(fn1), 5U,
+                                 reinterpret_cast<void*>(&Detour_ChainB), &orig1, code));
+    // Mutate fn1 so fn0 activates first, then fn1 fails CAS and triggers rollback.
+    const std::uint8_t raceByte = 0x90U;
+    EXPECT_TRUE(mhw_hook::WriteCodeBytes(reinterpret_cast<std::uintptr_t>(fn1), &raceByte, 1U));
+    EXPECT_TRUE(!eng.SealAndActivateBatch());
+
+    // Retired page containing info0.relay MUST remain PAGE_EXECUTE_READ (zero DEP crash!)
+    // and orig0 trampoline must still be callable cleanly!
+    MEMORY_BASIC_INFORMATION mbi{};
+    EXPECT_TRUE(::VirtualQuery(reinterpret_cast<LPCVOID>(info0.relay), &mbi, sizeof(mbi)) != 0U);
+    EXPECT_TRUE(mbi.Protect == PAGE_EXECUTE_READ);
+    EXPECT_TRUE(reinterpret_cast<IntFn>(orig0)(5) == 7);
+
+    // Retry on a fresh page after restoring fn1 -> must get a different page and succeed!
+    EXPECT_TRUE(mhw_hook::WriteCodeBytes(reinterpret_cast<std::uintptr_t>(fn1), code, 1U));
+    mhw_hook::DetourInfo infoRetry{};
+    EXPECT_TRUE(eng.PrepareBatch(reinterpret_cast<std::uintptr_t>(fn0), 5U,
+                                 reinterpret_cast<void*>(&Detour_ChainA), &g_chainOrigA, code, false, &infoRetry));
+    EXPECT_TRUE((infoRetry.relay & ~std::uintptr_t(0xFFFU)) != (info0.relay & ~std::uintptr_t(0xFFFU)));
+    EXPECT_TRUE(eng.SealAndActivateBatch());
+    EXPECT_TRUE(reinterpret_cast<IntFn>(fn0)(5) == 17);
+    eng.RemoveAll();
+
+    // Concurrent multi-thread CompareAndPatchBytes on the SAME 4KB PAGE_EXECUTE_READ page:
+    // Must produce 0 failures and leave the page strictly PAGE_EXECUTE_READ (no RWX leak).
+    EXPECT_TRUE(mhw_hook::ProtectExecuteRead(reinterpret_cast<std::uintptr_t>(scratch), mhw_hook::kPageSize));
+    std::atomic<int> failures{ 0 };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&, t]() {
+            const std::uintptr_t slot = reinterpret_cast<std::uintptr_t>(scratch + 0x100 + t * 16);
+            const std::uint8_t a[5]{ 0xCC, 0xCC, 0xCC, 0xCC, 0xCC };
+            const std::uint8_t b[5]{ 0x90, 0x90, 0x90, 0x90, static_cast<std::uint8_t>(t) };
+            for (int r = 0; r < 100; ++r) {
+                if (!mhw_hook::CompareAndPatchBytes(slot, a, b, 5U)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+                if (!mhw_hook::CompareAndPatchBytes(slot, b, a, 5U)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    EXPECT_TRUE(failures.load() == 0);
+    EXPECT_TRUE(::VirtualQuery(scratch, &mbi, sizeof(mbi)) != 0U);
+    EXPECT_TRUE(mbi.Protect == PAGE_EXECUTE_READ);
+
+    mhw_hook::ReleaseRegion(reinterpret_cast<std::uintptr_t>(scratch));
+    return true;
+}
+
+// ============================================================================
+//  Test 10: Auto-growing CtxArena across multiple chunks
+// ============================================================================
+bool Test10_AutoGrowingCtxArena() {
+    std::uintptr_t base = 0U, end = 0U;
+    EXPECT_TRUE(mhw_hook::GetModuleBounds(nullptr, base, end));
+
+    mhw_hook::CtxArena arena;
+    EXPECT_TRUE(arena.Init(base, end, mhw_hook::kPageSize)); // Start at just 4 KB
+    mhw_hook::Emitter e(512U);
+    for (int i = 0; i < 512; ++i) e.b({ 0x90U });
+
+    // Commit 24 * 512B = 12 KB -> must transparently grow to >= 3 chunks (12 KB).
+    std::vector<std::uintptr_t> stubs;
+    for (int i = 0; i < 24; ++i) {
+        const std::uintptr_t s = arena.Commit(e);
+        EXPECT_TRUE(s != 0U);
+        EXPECT_TRUE(mhw_hook::InRel32(base, s));
+        stubs.push_back(s);
+    }
+    EXPECT_TRUE(arena.Capacity() >= 3U * mhw_hook::kPageSize);
+    EXPECT_TRUE(arena.SealExecuteRead());
+    // Sealed arena rejects further commits and all chunks are PAGE_EXECUTE_READ.
+    EXPECT_TRUE(arena.Commit(e) == 0U);
+    for (std::uintptr_t s : stubs) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        EXPECT_TRUE(::VirtualQuery(reinterpret_cast<LPCVOID>(s), &mbi, sizeof(mbi)) != 0U);
+        EXPECT_TRUE(mbi.Protect == PAGE_EXECUTE_READ);
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -430,6 +704,10 @@ int main() {
     RUN_TEST(Test4_BatchDetourWXAndE8Reloc);
     RUN_TEST(Test5_ChainingRollbackAndOverwriteDetect);
     RUN_TEST(Test6_CtxHookCallGateAndPattern);
+    RUN_TEST(Test7_X64RelocatorAndNoFalseE8);
+    RUN_TEST(Test8_Scale512BatchAndMultiWave);
+    RUN_TEST(Test9_DepSafeRollbackAndConcurrentPatch);
+    RUN_TEST(Test10_AutoGrowingCtxArena);
     std::printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
