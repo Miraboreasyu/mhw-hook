@@ -66,34 +66,83 @@ std::uintptr_t TryAllocRegionAt(std::uintptr_t addr,
     return reinterpret_cast<std::uintptr_t>(p);
 }
 
+#if defined(_MSC_VER)
+#define MHW_HOOK_SEH_TRY __try
+#define MHW_HOOK_SEH_EXCEPT __except (EXCEPTION_EXECUTE_HANDLER)
+#else
+bool IsRangeReadableQuery(std::uintptr_t addr, std::size_t len) noexcept {
+    if (!addr || len == 0U) return false;
+    std::uintptr_t cur = addr;
+    const std::uintptr_t end = addr + len;
+    if (end < addr) return false;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (::VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0U ||
+            mbi.RegionSize == 0U || mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0U) {
+            return false;
+        }
+        const auto regEnd = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regEnd <= cur) return false;
+        cur = regEnd;
+    }
+    return true;
+}
+#endif
+
 bool TryGetPeHeadersSEH(std::uintptr_t  base,
                         std::uintptr_t& outEnd,
                         std::uint32_t&  outSizeOfImage,
                         std::uint32_t&  outTimeDateStamp) noexcept {
-    __try {
+#if defined(_MSC_VER)
+    MHW_HOOK_SEH_TRY {
+#else
+    if (!IsRangeReadableQuery(base, sizeof(IMAGE_DOS_HEADER))) return false;
+#endif
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
         if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<std::uintptr_t>(dos->e_lfanew));
+        if (dos->e_lfanew <= 0 || dos->e_lfanew > 0x100000) return false;
+        const std::uintptr_t ntAddr = base + static_cast<std::uintptr_t>(dos->e_lfanew);
+#if !defined(_MSC_VER)
+        if (!IsRangeReadableQuery(ntAddr, sizeof(IMAGE_NT_HEADERS64))) return false;
+#endif
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(ntAddr);
         if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
         outSizeOfImage   = nt->OptionalHeader.SizeOfImage;
         outTimeDateStamp = nt->FileHeader.TimeDateStamp;
         outEnd           = base + static_cast<std::uintptr_t>(outSizeOfImage);
         return outSizeOfImage > 0U;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+#if defined(_MSC_VER)
+    } MHW_HOOK_SEH_EXCEPT {
         return false;
     }
+#endif
 }
 
 bool TryGetTextSectionSEH(std::uintptr_t  moduleBase,
                           std::uintptr_t& outBegin,
                           std::size_t&    outLen) noexcept {
-    __try {
+#if defined(_MSC_VER)
+    MHW_HOOK_SEH_TRY {
+#else
+    if (!IsRangeReadableQuery(moduleBase, sizeof(IMAGE_DOS_HEADER))) return false;
+#endif
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(moduleBase);
         if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
-            moduleBase + static_cast<std::uintptr_t>(dos->e_lfanew));
+        if (dos->e_lfanew <= 0 || dos->e_lfanew > 0x100000) return false;
+        const std::uintptr_t ntAddr = moduleBase + static_cast<std::uintptr_t>(dos->e_lfanew);
+#if !defined(_MSC_VER)
+        if (!IsRangeReadableQuery(ntAddr, sizeof(IMAGE_NT_HEADERS64))) return false;
+#endif
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(ntAddr);
         if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
         const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+#if !defined(_MSC_VER)
+        if (!IsRangeReadableQuery(reinterpret_cast<std::uintptr_t>(sec),
+                                  static_cast<std::size_t>(nt->FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER))) {
+            return false;
+        }
+#endif
         for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
             if (std::memcmp(sec[i].Name, ".text", 5U) == 0) {
                 outBegin = moduleBase + static_cast<std::uintptr_t>(sec[i].VirtualAddress);
@@ -102,9 +151,11 @@ bool TryGetTextSectionSEH(std::uintptr_t  moduleBase,
             }
         }
         return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+#if defined(_MSC_VER)
+    } MHW_HOOK_SEH_EXCEPT {
         return false;
     }
+#endif
 }
 
 bool CompareAndPatch8SEH(std::uintptr_t      alignedBase,
@@ -112,7 +163,9 @@ bool CompareAndPatch8SEH(std::uintptr_t      alignedBase,
                          const std::uint8_t* expected,
                          const std::uint8_t* desired,
                          std::size_t         len) noexcept {
-    __try {
+#if defined(_MSC_VER)
+    MHW_HOOK_SEH_TRY {
+#endif
         auto* qwordPtr = reinterpret_cast<volatile LONG64*>(alignedBase);
         LONG64 cur = *qwordPtr;
         for (;;) {
@@ -122,15 +175,17 @@ bool CompareAndPatch8SEH(std::uintptr_t      alignedBase,
             }
             LONG64 next = cur;
             std::memcpy(reinterpret_cast<std::uint8_t*>(&next) + off, desired, len);
-            const LONG64 prev = _InterlockedCompareExchange64(qwordPtr, next, cur);
+            const LONG64 prev = ::InterlockedCompareExchange64(qwordPtr, next, cur);
             if (prev == cur) {
                 return true;
             }
             cur = prev;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+#if defined(_MSC_VER)
+    } MHW_HOOK_SEH_EXCEPT {
         return false;
     }
+#endif
 }
 
 bool CompareAndPatch16SEH(std::uintptr_t      alignedBase,
@@ -138,7 +193,8 @@ bool CompareAndPatch16SEH(std::uintptr_t      alignedBase,
                           const std::uint8_t* expected,
                           const std::uint8_t* desired,
                           std::size_t         len) noexcept {
-    __try {
+#if defined(_MSC_VER)
+    MHW_HOOK_SEH_TRY {
         auto* owordPtr = reinterpret_cast<volatile LONG64*>(alignedBase);
         alignas(16) LONG64 cur[2]{ owordPtr[0], owordPtr[1] };
         for (;;) {
@@ -153,33 +209,48 @@ bool CompareAndPatch16SEH(std::uintptr_t      alignedBase,
             }
             // On failure, _InterlockedCompareExchange128 already updated `cur` with live memory.
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } MHW_HOOK_SEH_EXCEPT {
         return false;
     }
+#else
+    if (std::memcmp(reinterpret_cast<const void*>(alignedBase + off), expected, len) != 0) {
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(alignedBase + off), desired, len);
+    return true;
+#endif
 }
 
 bool CompareAndPatchFallbackSEH(std::uintptr_t      addr,
                                 const std::uint8_t* expected,
                                 const std::uint8_t* desired,
                                 std::size_t         len) noexcept {
-    __try {
+#if defined(_MSC_VER)
+    MHW_HOOK_SEH_TRY {
+#endif
         if (std::memcmp(reinterpret_cast<const void*>(addr), expected, len) != 0) {
             return false;
         }
         std::memcpy(reinterpret_cast<void*>(addr), desired, len);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+#if defined(_MSC_VER)
+    } MHW_HOOK_SEH_EXCEPT {
         return false;
     }
+#endif
 }
 
 bool WriteBytesRawSEH(std::uintptr_t addr, const void* bytes, std::size_t len) noexcept {
-    __try {
+#if defined(_MSC_VER)
+    MHW_HOOK_SEH_TRY {
+#endif
         std::memcpy(reinterpret_cast<void*>(addr), bytes, len);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+#if defined(_MSC_VER)
+    } MHW_HOOK_SEH_EXCEPT {
         return false;
     }
+#endif
 }
 
 } // namespace
@@ -443,32 +514,49 @@ void ReleaseRegion(std::uintptr_t base) noexcept {
 bool TryReadPtrSEH(std::uintptr_t addr, std::uintptr_t& outVal) noexcept {
     outVal = 0U;
     if (!IsCanonicalUserPtr(addr)) return false;
-    __try {
+#if defined(_MSC_VER)
+    MHW_HOOK_SEH_TRY {
         outVal = *reinterpret_cast<const std::uintptr_t*>(addr);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } MHW_HOOK_SEH_EXCEPT {
         outVal = 0U;
         return false;
     }
+#else
+    if (!IsRangeReadableQuery(addr, sizeof(std::uintptr_t))) return false;
+    std::memcpy(&outVal, reinterpret_cast<const void*>(addr), sizeof(outVal));
+    return true;
+#endif
 }
 
 bool CopyBytesSEH(std::uintptr_t src, void* dst, std::size_t len) noexcept {
     if (!IsCanonicalUserPtr(src) || !dst || len == 0U) return false;
-    __try {
+#if defined(_MSC_VER)
+    MHW_HOOK_SEH_TRY {
         std::memcpy(dst, reinterpret_cast<const void*>(src), len);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } MHW_HOOK_SEH_EXCEPT {
         return false;
     }
+#else
+    if (!IsRangeReadableQuery(src, len)) return false;
+    std::memcpy(dst, reinterpret_cast<const void*>(src), len);
+    return true;
+#endif
 }
 
 bool CheckBytesSEH(std::uintptr_t addr, const std::uint8_t* expected, std::size_t len) noexcept {
     if (!IsCanonicalUserPtr(addr) || !expected || len == 0U) return false;
-    __try {
+#if defined(_MSC_VER)
+    MHW_HOOK_SEH_TRY {
         return std::memcmp(reinterpret_cast<const void*>(addr), expected, len) == 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } MHW_HOOK_SEH_EXCEPT {
         return false;
     }
+#else
+    if (!IsRangeReadableQuery(addr, len)) return false;
+    return std::memcmp(reinterpret_cast<const void*>(addr), expected, len) == 0;
+#endif
 }
 
 bool WriteCodeBytes(std::uintptr_t addr, const void* bytes, std::size_t len) noexcept {
@@ -486,7 +574,7 @@ bool WriteCodeBytes(std::uintptr_t addr, const void* bytes, std::size_t len) noe
             ::FlushInstructionCache(::GetCurrentProcess(), reinterpret_cast<void*>(addr), len);
             return true;
         }
-        ::_mm_pause();
+        YieldProcessor();
         ::Sleep(0);
     }
     return false;
@@ -542,7 +630,7 @@ bool CompareAndPatchBytes(std::uintptr_t      addr,
         if (!CheckBytesSEH(addr, expected, len)) {
             return false;
         }
-        ::_mm_pause();
+        YieldProcessor();
         ::Sleep(0);
     }
     return false;
